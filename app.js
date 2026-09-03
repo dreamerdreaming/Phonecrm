@@ -143,6 +143,106 @@
 
     checkReminders();
     setInterval(checkReminders, REMINDER_CHECK_INTERVAL_MS);
+
+    handleIncomingShare();
+  }
+
+  /* ===================== Share-to-CRM (Android share sheet) ===================== */
+  /* When someone shares a WhatsApp contact/message to Phone CRM (installed as a PWA
+     on Android), the service worker stashes the raw shared data and redirects here
+     with ?shared=1. We read it, parse out a name/phone, and open a pre-filled
+     Add Customer form so the person can review before saving — nothing is ever
+     auto-saved without a look first. */
+
+  async function handleIncomingShare() {
+    if (!location.search.includes('shared=1')) return;
+    history.replaceState(null, '', location.pathname);
+
+    if (!('caches' in window)) return;
+    try {
+      const cache = await caches.open('phonecrm-share-inbox');
+      const res = await cache.match('/__shared-payload');
+      if (!res) return;
+      const payload = await res.json();
+      await cache.delete('/__shared-payload');
+
+      const parsed = parseSharedPayload(payload);
+      if (!parsed.name && !parsed.phone) {
+        toast("Shared, but couldn't find a name or number in it — fill it in manually", 'error');
+        openCustomerModal(null);
+        return;
+      }
+      toast('Contact captured from share — check the details and save', 'success');
+      openCustomerModal(null, parsed);
+    } catch (err) {
+      /* nothing shared, or the cache entry expired — silently ignore */
+    }
+  }
+
+  /** Best-effort extraction of a name + phone number from whatever got shared:
+   *  a vCard file (from "Share Contact"), plain shared text, or a wa.me URL. */
+  function parseSharedPayload(payload) {
+    let name = '';
+    let phone = '';
+
+    if (payload.fileText && /BEGIN:VCARD/i.test(payload.fileText)) {
+      const fn = payload.fileText.match(/^FN:(.+)$/mi);
+      if (fn) name = fn[1].trim();
+      if (!name) {
+        const n = payload.fileText.match(/^N:([^;\r\n]*);([^;\r\n]*)/mi);
+        if (n) name = [n[2], n[1]].filter(Boolean).join(' ').trim();
+      }
+      const tel = payload.fileText.match(/^TEL[^:]*:([+\d][\d\s\-().]*\d)/mi);
+      if (tel) phone = tel[1].trim();
+    }
+
+    const looseSource = [payload.text, payload.url, payload.title].filter(Boolean).join('\n');
+
+    if (!phone) {
+      const wa = looseSource.match(/wa\.me\/(\d{6,15})/i);
+      if (wa) phone = '+' + wa[1];
+    }
+    if (!phone) {
+      const num = looseSource.match(/(\+?\d[\d\s\-().]{6,}\d)/);
+      if (num) phone = num[1].trim();
+    }
+
+    if (!name) {
+      name = (payload.title || '').trim();
+    }
+    if (!name && payload.text) {
+      const withoutPhone = phone ? payload.text.split(phone).join(' ') : payload.text;
+      const firstLine = withoutPhone.split(/\r?\n/).map((l) => l.trim()).find((l) => l && /[a-zA-Z]/.test(l));
+      if (firstLine) name = firstLine.replace(/[:\-–,]+$/, '').trim().slice(0, 60);
+    }
+
+    return { name, phone };
+  }
+
+  /** Reads the clipboard (user-gesture triggered) and runs it through the same
+   *  parser — the cross-platform equivalent of the Android share sheet, since
+   *  iOS Safari has no Web Share Target support for home-screen apps. */
+  async function pasteFromClipboard() {
+    if (!navigator.clipboard || !navigator.clipboard.readText) {
+      toast('Clipboard access is not supported in this browser', 'error');
+      return;
+    }
+    try {
+      const text = await navigator.clipboard.readText();
+      if (!text || !text.trim()) { toast('Clipboard is empty'); return; }
+      const parsed = parseSharedPayload({ text });
+      if (!parsed.name && !parsed.phone) {
+        toast("Couldn't find a name or number in the clipboard text", 'error');
+        return;
+      }
+      const nameField = $('#f_name');
+      const phoneField = $('#f_phone');
+      if (nameField && parsed.name && !nameField.value.trim()) nameField.value = parsed.name;
+      if (phoneField && parsed.phone && !phoneField.value.trim()) phoneField.value = parsed.phone;
+      toast('Pasted from clipboard', 'success');
+    } catch (err) {
+      toast('Clipboard permission was blocked', 'error');
+    }
   }
 
   async function ensureAtLeastOneProfile() {
@@ -585,16 +685,17 @@
 
   /* --------------------------- Customer form modal ------------------------ */
 
-  function openCustomerModal(customerId) {
+  function openCustomerModal(customerId, prefill) {
     const editing = customerId ? state.customers.find((c) => c.id === customerId) : null;
-    const c = editing || {
+    const c = editing || Object.assign({
       name: '', phone: '', email: '', company: '', leadStatus: 'cold', orderStatus: 'new',
       amount: '', notes: '', followUpDate: null, tags: [], reminderDate: null,
-    };
+    }, prefill || {});
 
     openModal(`
       <div class="modal-head">
         <h3>${editing ? 'Edit customer' : 'Add customer'}</h3>
+        ${!editing ? `<button type="button" class="btn btn-ghost btn-sm" id="btnPasteContact" title="Paste name/number copied from WhatsApp">${ICONS.upload} Paste</button>` : ''}
         <button class="icon-btn" data-close-modal>${ICONS.close}</button>
       </div>
       <form id="customerForm">
@@ -666,6 +767,8 @@
     if (editing) {
       $('#btnDeleteFromModal').addEventListener('click', () => confirmDeleteCustomer(editing.id));
     }
+    const pasteBtn = $('#btnPasteContact');
+    if (pasteBtn) pasteBtn.addEventListener('click', pasteFromClipboard);
   }
 
   async function submitCustomerForm(e, existingId) {

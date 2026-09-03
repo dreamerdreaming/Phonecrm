@@ -3,7 +3,7 @@
    connection after the first successful visit. All customer data lives in
    IndexedDB, not here — this file only caches static files. */
 
-const CACHE_VERSION = 'phonecrm-v1';
+const CACHE_VERSION = 'phonecrm-v2';
 const APP_SHELL = [
   './',
   './index.html',
@@ -39,8 +39,19 @@ self.addEventListener('activate', (event) => {
   );
 });
 
+// ---- Web Share Target: "Share" a WhatsApp contact/message straight into
+// the app. A static host can't accept POST requests on its own, so the
+// service worker intercepts it here, stashes the shared data, and redirects
+// to a normal GET load that the page can then read and act on.
 self.addEventListener('fetch', (event) => {
   const req = event.request;
+  const shareUrl = new URL(req.url);
+
+  if (req.method === 'POST' && shareUrl.pathname.endsWith('/index.html')) {
+    event.respondWith(handleShareTarget(event));
+    return;
+  }
+
   if (req.method !== 'GET') return;
 
   const url = new URL(req.url);
@@ -70,3 +81,24 @@ self.addEventListener('fetch', (event) => {
     })
   );
 });
+
+async function handleShareTarget(event) {
+  try {
+    const formData = await event.request.formData();
+    const file = formData.get('shared_file');
+    const payload = {
+      title: formData.get('title') || '',
+      text: formData.get('text') || '',
+      url: formData.get('url') || '',
+      fileText: file && typeof file.text === 'function' ? await file.text() : '',
+    };
+    const cache = await caches.open('phonecrm-share-inbox');
+    await cache.put('/__shared-payload', new Response(JSON.stringify(payload), {
+      headers: { 'Content-Type': 'application/json' },
+    }));
+  } catch (err) {
+    // If parsing fails for any reason, fall through to a normal app open
+    // below rather than leaving the share sheet stuck.
+  }
+  return Response.redirect('./index.html?shared=1', 303);
+}
